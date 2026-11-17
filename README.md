@@ -19,13 +19,16 @@
           └─────────┬──────────┘  (WAL, 卷挂载)  └─────────┬──────────┘
                     └──────────────► cache.db ◄────────────┘
                   表: snapshots(valid/stale) / inflight(租约) / failures(冷却)
+                    └──────────────► audit.db ◄────────────┘
+                  表: route_audit(只追加，路由决策审计；独立文件，故障域隔离)
 ```
 
 - **配置源** (`app/source.py`)：`POST /admin/publish` 每发一次，该服务 `revision + 1`；
   `GET /services/{s}/current` 返回当前修订（轻量、不受故障注入影响）；
   `GET /services/{s}/revisions/{r}` 返回指定修订全量节点（慢/错/挂起只作用在这里）。
 - **缓存实例** (`app/cache.py`)：两个实例共享一个 SQLite 文件，无独立缓存进程，
-  协调状态全部落在共享库的三张表里。
+  协调状态全部落在共享库的三张表里；路由决策审计落在同卷的独立文件 `audit.db`
+  （表 `route_audit`，只追加），与快照库故障域隔离。
 
 ## 关键保证与实现方式
 
@@ -52,6 +55,17 @@
    `GET /snapshots/{service}` 与 `/snapshots/{service}/revisions/{r}` 在源故障期间仍可读。
    源整体宕机时，已有有效快照的服务降级返回（`degraded=true`），无快照才 503。
 
+6. **路由决策审计（每次 /routes 查询必留痕，只记最终对外结果）**
+   每次 `GET /routes/{service}` 在返回前向**独立审计库**（`audit.db`，与快照库文件隔离）
+   只追加一条 `route_audit` 记录：请求 ID、处理实例、服务、HTTP 状态码、实际返回的
+   节点与修订、`degraded` 降级标记、快照状态（`valid` 现役 / `stale` 降级旧快照）、
+   失败原因与时间戳。回源中途的租约/等待不单独记录，回源失败、修订交错（409）、
+   源失联（降级或 503）都只记录最终一次对外结果。记录只追加，后来的发布或快照改动
+   不会改写旧记录。审计落库失败时**不返回未记录的路由**，统一明确 `503`
+   （`error=audit storage unavailable...`，带 `original_status_code`），且不触碰快照库。
+   回看：`GET /audit/routes/{service}`（按服务、提交顺序）与
+   `GET /audit/routes`（全局顺序），均支持 `after_seq` 增量、`limit` 分页。
+
 ## 运行
 
 ### Docker Compose（目标部署方式）
@@ -77,17 +91,22 @@ bash scripts/run_local.sh
 ## /docs 可操作的完整流程
 
 1. source `/docs` → `POST /admin/publish` 发布 `payments` 的节点（重复发布观察 revision 递增）
-2. cache `/docs` → `GET /routes/payments` 查询，观察 `revision / nodes / from_cache / served_by`
+2. cache `/docs` → `GET /routes/payments` 查询，观察 `revision / nodes / from_cache / served_by / request_id / audit_seq`
 3. source → `POST /admin/fault` 设 `{"mode":"delay","delay":2}` 模拟慢响应；
    `error` 模拟 5xx；`hang` 模拟挂起；`ok` 恢复
-4. cache → `GET /debug/state` 看 inflight 租约、failures 冷却、snapshots 状态
+4. cache → `GET /debug/state` 看 inflight 租约、failures 冷却、snapshots 状态、审计计数
 5. cache → `GET /snapshots/payments` 看全部历史快照（含 stale）
+6. cache → `GET /audit/routes/payments` 按提交顺序回看每次查询实际返回的节点/修订/状态/降级标记/失败原因；
+   失败响应 body 里的 `request_id` 可在此定位到唯一审计记录；
+   `POST /debug/audit-fault` 传 `{"fail":true}` 模拟审计库故障，观察 /routes 统一 503、
+   快照接口不受影响，再传 `{"fail":false}` 恢复
 
 ## 自测
 
 ```bash
 .venv/bin/python -I tests/test_integration.py   # 13 项：修订一致性/并发合并/接管/跨修订/故障
 .venv/bin/python -I tests/test_edge.py          # 边界：源宕机降级、404、发布交错单调性
+.venv/bin/python -I tests/test_audit.py         # 16 项：审计字段/回看/交错只记终态/降级区分/不可变/存储故障/并发归属
 ```
 
 ## 环境变量（cache）
@@ -95,9 +114,25 @@ bash scripts/run_local.sh
 | 变量 | 默认 | 含义 |
 | --- | --- | --- |
 | `CACHE_DB` | `/data/cache.db` | 共享 SQLite 路径 |
+| `AUDIT_DB` | 与 `CACHE_DB` 同目录的 `audit.db` | 路由决策审计库（独立文件，建议与快照库同卷共享） |
+| `AUDIT_FAIL_ON_WRITE` | `false` | `true` 时启动即模拟审计落库持续失败（自测 fail-closed 用） |
 | `SOURCE_BASE` | `http://source:8080` | 配置源地址 |
-| `INSTANCE_ID` | 自动生成 | 实例标识（租约 leader 字段） |
+| `INSTANCE_ID` | 自动生成 | 实例标识（租约 leader、审计 instance_id 字段） |
 | `FETCH_TIMEOUT` | `6` | 回源硬超时秒数 |
 | `LEASE_TTL` | `2` | 租约有效期秒数 |
 | `HEARTBEAT_INTERVAL` | `0.7` | 续租间隔秒数 |
 | `FAILURE_COOLDOWN` | `3` | 失败冷却秒数 |
+
+## 审计表结构（route_audit）
+
+| 字段 | 含义 |
+| --- | --- |
+| `seq` | 自增主键，全局提交顺序，回看与 `after_seq` 分页依据 |
+| `request_id` | 每次 /routes 请求唯一 ID，响应 body（含错误响应）回带，可定位唯一记录 |
+| `instance_id` | 实际处理该请求的缓存实例（并发请求不会归到别的实例/请求） |
+| `service` / `status_code` | 服务名与最终对外 HTTP 状态（200/404/409/503） |
+| `revision` / `nodes` | 实际返回给调用方的修订与节点；失败时 nodes 为 NULL，不泄露未对外数据 |
+| `degraded` / `snapshot_status` | 降级标记；`valid`=已核实现役路由，`stale`=源失联时降级的旧快照 |
+| `from_cache` / `coalesced` | 是否缓存命中、是否并发合并结果 |
+| `reason` | 失败原因（503/409/404），成功为 NULL |
+| `recorded_at` | 落库时间戳。业务路径只追加，无更新/删除（仅 `/debug/reset` 测试复位会清空） |

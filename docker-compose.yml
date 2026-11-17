@@ -21,6 +21,7 @@ services:
     command: uvicorn app.cache:app --host 0.0.0.0 --port 8081
     environment:
       CACHE_DB: /shared/cache.db
+      AUDIT_DB: /shared/audit.db
       SOURCE_BASE: http://source:8080
       INSTANCE_ID: cache1
       FETCH_TIMEOUT: "6"
@@ -45,6 +46,7 @@ services:
     command: uvicorn app.cache:app --host 0.0.0.0 --port 8081
     environment:
       CACHE_DB: /shared/cache.db
+      AUDIT_DB: /shared/audit.db
       SOURCE_BASE: http://source:8080
       INSTANCE_ID: cache2
       FETCH_TIMEOUT: "6"

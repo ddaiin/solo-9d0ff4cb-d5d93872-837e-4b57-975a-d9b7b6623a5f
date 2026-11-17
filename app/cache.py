@@ -27,9 +27,12 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 DB_PATH = os.environ.get("CACHE_DB", "/data/cache.db")
+AUDIT_DB = os.environ.get(
+    "AUDIT_DB", os.path.join(os.path.dirname(DB_PATH) or ".", "audit.db")
+)
 SOURCE_BASE = os.environ.get("SOURCE_BASE", "http://source:8080")
 INSTANCE_ID = os.environ.get("INSTANCE_ID", f"cache-{uuid.uuid4().hex[:8]}")
 HTTP_TIMEOUT = float(os.environ.get("FETCH_TIMEOUT", "6.0"))
@@ -37,6 +40,15 @@ LEASE_TTL = float(os.environ.get("LEASE_TTL", "2.0"))
 HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", "0.7"))
 FAILURE_COOLDOWN = float(os.environ.get("FAILURE_COOLDOWN", "3.0"))
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.15"))
+
+# 审计落库故障注入：env 启动即持续失败；/debug/audit-fault 可在运行期切换。
+# 仅用于自测"审计存储不可用"路径，生产保持默认 false。
+_audit_fail_injected = os.environ.get("AUDIT_FAIL_ON_WRITE", "") not in (
+    "",
+    "0",
+    "false",
+    "False",
+)
 
 
 def _connect() -> sqlite3.Connection:
@@ -89,6 +101,156 @@ def init_db() -> None:
         """
     )
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 路由决策审计（独立 SQLite 文件，与快照库隔离）
+#
+# 设计要点：
+# - 每次 /routes 查询在"返回前"只追加一条最终对外结果（成功或失败），
+#   回源中途的租约/等待等中间状态不单独记录；
+# - 记录为只追加（无 UPDATE/DELETE 业务路径），后来的发布或快照改动
+#   不可能改写旧记录；
+# - 审计库与快照库是不同文件：审计落库故障不会破坏原快照；
+# - 两个实例共享同一审计库，seq 为自增主键，配合 request_id 保证并发
+#   请求的记录不会互相归属。
+# ---------------------------------------------------------------------------
+class AuditUnavailable(Exception):
+    """审计落库失败：调用方不得返回未记录的成功路由。"""
+
+
+def _audit_connect() -> sqlite3.Connection:
+    # 单独的连接函数，绝不与快照库 _connect 混用，故障域隔离。
+    conn = sqlite3.connect(AUDIT_DB, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_audit_db() -> None:
+    os.makedirs(os.path.dirname(AUDIT_DB) or ".", exist_ok=True)
+    conn = _audit_connect()
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS route_audit (
+                seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id  TEXT NOT NULL,
+                instance_id TEXT NOT NULL,
+                service     TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                revision    INTEGER,
+                nodes       TEXT,
+                degraded    INTEGER NOT NULL DEFAULT 0,
+                from_cache  INTEGER,
+                coalesced   INTEGER,
+                snapshot_status TEXT,
+                reason      TEXT,
+                recorded_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_route_audit_service_seq "
+            "ON route_audit(service, seq)"
+        )
+    finally:
+        conn.close()
+
+
+def insert_audit_entry(entry: dict[str, Any]) -> int:
+    """只追加一条审计记录，返回全局提交序号 seq。
+
+    任何异常（含故障注入）统一抛 AuditUnavailable，由端点转换为 503。
+    """
+    if _audit_fail_injected:
+        raise AuditUnavailable("audit storage fault injected (AUDIT_FAIL_ON_WRITE)")
+    try:
+        conn = _audit_connect()
+    except Exception as exc:
+        raise AuditUnavailable(f"audit connect failed: {exc!r}") from exc
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                "INSERT INTO route_audit(request_id, instance_id, service, status_code, "
+                "revision, nodes, degraded, from_cache, coalesced, snapshot_status, "
+                "reason, recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    entry["request_id"],
+                    entry["instance_id"],
+                    entry["service"],
+                    entry["status_code"],
+                    entry["revision"],
+                    json.dumps(entry["nodes"]) if entry.get("nodes") is not None else None,
+                    1 if entry.get("degraded") else 0,
+                    None if entry.get("from_cache") is None else int(bool(entry["from_cache"])),
+                    None if entry.get("coalesced") is None else int(bool(entry["coalesced"])),
+                    entry.get("snapshot_status"),
+                    (entry.get("reason") or None) and str(entry["reason"])[:1000],
+                    entry["recorded_at"],
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        except Exception:
+            conn.rollback()
+            raise
+    except AuditUnavailable:
+        raise
+    except Exception as exc:
+        raise AuditUnavailable(f"audit write failed: {exc!r}") from exc
+    finally:
+        conn.close()
+
+
+def _audit_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "seq": r["seq"],
+        "request_id": r["request_id"],
+        "instance_id": r["instance_id"],
+        "service": r["service"],
+        "status_code": r["status_code"],
+        "revision": r["revision"],
+        "nodes": json.loads(r["nodes"]) if r["nodes"] is not None else None,
+        "degraded": bool(r["degraded"]),
+        "from_cache": None if r["from_cache"] is None else bool(r["from_cache"]),
+        "coalesced": None if r["coalesced"] is None else bool(r["coalesced"]),
+        "snapshot_status": r["snapshot_status"],
+        "reason": r["reason"],
+        "recorded_at": r["recorded_at"],
+    }
+
+
+def query_audit(
+    service: str | None = None,
+    after_seq: int = 0,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """按服务和提交顺序回看；after_seq 支持增量拉取。"""
+    try:
+        conn = _audit_connect()
+        try:
+            if service is None:
+                rows = conn.execute(
+                    "SELECT * FROM route_audit WHERE seq>? ORDER BY seq ASC LIMIT ?",
+                    (after_seq, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM route_audit WHERE service=? AND seq>? "
+                    "ORDER BY seq ASC LIMIT ?",
+                    (service, after_seq, limit),
+                ).fetchall()
+            return [_audit_row_to_dict(r) for r in rows]
+        finally:
+            conn.close()
+    except AuditUnavailable:
+        raise
+    except Exception as exc:
+        raise AuditUnavailable(f"audit read failed: {exc!r}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -513,9 +675,16 @@ app = FastAPI(
 @app.on_event("startup")
 async def _startup() -> None:
     init_db()
+    # 审计库独立：即便此处建表失败也不影响快照服务本身，
+    # 后续 /routes 会因无法落审计而明确报 503（见 query_route）。
+    try:
+        init_audit_db()
+    except Exception as exc:  # pragma: no cover - 启动期容错
+        print(f"[audit] init failed, route queries will fail closed: {exc!r}")
 
 
 class QueryResult(BaseModel):
+    request_id: str
     service: str
     revision: int
     nodes: list[str]
@@ -525,11 +694,156 @@ class QueryResult(BaseModel):
     degraded: bool | None = None
     cached_at: float | None = None
     snapshot_status: str | None = None
+    audit_seq: int | None = None
 
 
-@app.get("/routes/{service}", response_model=QueryResult, summary="查询服务当前路由（含修订）")
+def _extract_audit_fields(
+    service: str, request_id: str, status_code: int, payload: Any
+) -> dict[str, Any]:
+    """从成功响应体或 HTTPException.detail 中提取审计字段（只记录最终结果）。"""
+    entry: dict[str, Any] = {
+        "request_id": request_id,
+        "instance_id": INSTANCE_ID,
+        "service": service,
+        "status_code": status_code,
+        "revision": None,
+        "nodes": None,
+        "degraded": False,
+        "from_cache": None,
+        "coalesced": None,
+        "snapshot_status": None,
+        "reason": None,
+        "recorded_at": time.time(),
+    }
+    if not isinstance(payload, dict):
+        if status_code >= 400:
+            entry["reason"] = str(payload)
+        return entry
+
+    # 成功响应：记录实际返回给调用方的节点与修订
+    if status_code == 200:
+        entry["revision"] = payload.get("revision")
+        entry["nodes"] = payload.get("nodes")
+        entry["degraded"] = bool(payload.get("degraded"))
+        entry["from_cache"] = payload.get("from_cache")
+        entry["coalesced"] = payload.get("coalesced")
+        if payload.get("snapshot_status"):
+            entry["snapshot_status"] = payload["snapshot_status"]
+        elif payload.get("from_cache"):
+            # 缓存命中（含降级旧快照）对应的快照状态，供与已核实现役路由区分
+            entry["snapshot_status"] = "stale" if payload.get("degraded") else "valid"
+        else:
+            entry["snapshot_status"] = "valid"
+        return entry
+
+    # 失败响应：detail 可能是 dict 或字符串
+    detail = payload.get("detail", payload)
+    if isinstance(detail, dict):
+        entry["reason"] = detail.get("reason") or detail.get("error")
+        if "requested_revision" in detail:
+            entry["revision"] = detail["requested_revision"]
+        elif "current_revision" in detail:
+            entry["revision"] = detail["current_revision"]
+        if "fetched_revision" in detail:
+            entry["revision"] = detail["fetched_revision"]
+        last_good = detail.get("last_good")
+        if isinstance(last_good, dict):
+            # 503 本身不返回节点；last_good 仅排障用，不记为实际返回节点
+            entry["snapshot_status"] = "last_good:valid"
+    else:
+        entry["reason"] = str(detail)
+    return entry
+
+
+@app.get("/routes/{service}", response_model=QueryResult, summary="查询服务当前路由（含修订，结果落审计）")
 async def query_route(service: str) -> dict[str, Any]:
-    return await _query(service)
+    request_id = uuid.uuid4().hex
+    try:
+        result = await _query(service)
+    except HTTPException as exc:
+        # 归一化 detail 为 dict，并在失败响应上携带 request_id，
+        # 便于调用方凭 ID 回看对应的审计记录。
+        detail = exc.detail
+        if not isinstance(detail, dict):
+            detail = {"error": detail}
+        detail["request_id"] = request_id
+        status_code = exc.status_code
+        entry = _extract_audit_fields(service, request_id, status_code, {"detail": detail})
+        try:
+            seq = insert_audit_entry(entry)
+        except AuditUnavailable as audit_exc:
+            # 审计落库失败：不得返回未记录的结果，明确报不可用。
+            # 此处不触碰快照库，原快照保持不变。
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "audit storage unavailable; unrecorded route is not returned",
+                    "reason": str(audit_exc),
+                    "request_id": request_id,
+                    "original_status_code": status_code,
+                },
+            )
+        detail["audit_seq"] = seq
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    # 成功路径：先落审计，落库成功才把结果返回给调用方
+    result["request_id"] = request_id
+    entry = _extract_audit_fields(service, request_id, 200, result)
+    try:
+        seq = insert_audit_entry(entry)
+    except AuditUnavailable as audit_exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "audit storage unavailable; unrecorded route is not returned",
+                "reason": str(audit_exc),
+                "request_id": request_id,
+                "original_status_code": 200,
+            },
+        )
+    result["audit_seq"] = seq
+    return result
+
+
+@app.get(
+    "/audit/routes/{service}",
+    summary="按服务回看路由决策审计（提交顺序，支持 after_seq 增量）",
+)
+async def get_service_audit(
+    service: str, after_seq: int = 0, limit: int = 100
+) -> dict[str, Any]:
+    limit = min(max(1, limit), 1000)
+    try:
+        entries = query_audit(service=service, after_seq=after_seq, limit=limit)
+    except AuditUnavailable as exc:
+        raise HTTPException(status_code=503, detail={"error": "audit storage unavailable",
+                                                      "reason": str(exc)})
+    return {
+        "service": service,
+        "instance_id": INSTANCE_ID,
+        "after_seq": after_seq,
+        "limit": limit,
+        "entries": entries,
+    }
+
+
+@app.get(
+    "/audit/routes",
+    summary="回看全部服务的路由决策审计（全局提交顺序，支持 after_seq 增量）",
+)
+async def get_all_audit(after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+    limit = min(max(1, limit), 1000)
+    try:
+        entries = query_audit(service=None, after_seq=after_seq, limit=limit)
+    except AuditUnavailable as exc:
+        raise HTTPException(status_code=503, detail={"error": "audit storage unavailable",
+                                                      "reason": str(exc)})
+    return {
+        "instance_id": INSTANCE_ID,
+        "after_seq": after_seq,
+        "limit": limit,
+        "entries": entries,
+    }
 
 
 @app.get("/snapshots/{service}", summary="列出该服务全部缓存快照（含 stale，供排障）")
@@ -577,7 +891,7 @@ async def get_snapshot(service: str, revision: int) -> dict[str, Any]:
         conn.close()
 
 
-@app.get("/debug/state", summary="共享数据库内部状态（inflight/failures/快照）")
+@app.get("/debug/state", summary="共享数据库内部状态（inflight/failures/快照/审计）")
 async def debug_state() -> dict[str, Any]:
     conn = _connect()
     try:
@@ -600,7 +914,7 @@ async def debug_state() -> dict[str, Any]:
                 "ORDER BY service, revision"
             ).fetchall()
         ]
-        return {
+        state = {
             "instance_id": INSTANCE_ID,
             "now": time.time(),
             "inflight": inflight,
@@ -609,9 +923,28 @@ async def debug_state() -> dict[str, Any]:
         }
     finally:
         conn.close()
+    # 审计库独立读取，审计库故障不影响快照状态输出
+    try:
+        aconn = _audit_connect()
+        try:
+            total = aconn.execute("SELECT COUNT(*) FROM route_audit").fetchone()[0]
+        finally:
+            aconn.close()
+        state["audit"] = {
+            "db_path": AUDIT_DB,
+            "total": total,
+            "fail_injected": _audit_fail_injected,
+        }
+    except AuditUnavailable as exc:
+        state["audit"] = {"db_path": AUDIT_DB, "unavailable": str(exc),
+                          "fail_injected": _audit_fail_injected}
+    except Exception as exc:
+        state["audit"] = {"db_path": AUDIT_DB, "unavailable": f"{exc!r}",
+                          "fail_injected": _audit_fail_injected}
+    return state
 
 
-@app.post("/debug/reset", summary="清空共享缓存状态（测试用）")
+@app.post("/debug/reset", summary="清空共享缓存与审计状态（测试用）")
 async def debug_reset() -> dict[str, Any]:
     conn = _connect()
     try:
@@ -620,7 +953,36 @@ async def debug_reset() -> dict[str, Any]:
         conn.execute("DELETE FROM failures")
     finally:
         conn.close()
-    return {"reset": True, "by": INSTANCE_ID}
+    audit_reset = "ok"
+    try:
+        aconn = _audit_connect()
+        try:
+            # 仅测试复位使用；业务路径对 route_audit 只追加、不删除
+            aconn.execute("DELETE FROM route_audit")
+            aconn.execute(
+                "DELETE FROM sqlite_sequence WHERE name='route_audit'"
+            )
+        finally:
+            aconn.close()
+    except Exception as exc:
+        audit_reset = f"failed: {exc!r}"
+    return {"reset": True, "by": INSTANCE_ID, "audit_reset": audit_reset}
+
+
+class AuditFaultRequest(BaseModel):
+    fail: bool = Field(..., description="true=后续审计写入全部失败（模拟存储故障）；false=恢复")
+
+
+@app.post("/debug/audit-fault", summary="审计落库故障注入开关（自测用）")
+async def set_audit_fault(req: AuditFaultRequest) -> dict[str, Any]:
+    global _audit_fail_injected
+    _audit_fail_injected = bool(req.fail)
+    return {"audit_fail_injected": _audit_fail_injected, "by": INSTANCE_ID}
+
+
+@app.get("/debug/audit-fault", summary="查看审计故障注入状态")
+async def get_audit_fault() -> dict[str, Any]:
+    return {"audit_fail_injected": _audit_fail_injected, "audit_db": AUDIT_DB}
 
 
 @app.get("/health", summary="健康检查")
